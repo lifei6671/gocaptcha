@@ -1,12 +1,61 @@
 package gocaptcha
 
 import (
+	"bytes"
 	"errors"
 	"image"
+	"image/color"
 	"image/draw"
 	"math/rand"
+	"sync"
 	"testing"
 )
+
+func TestIndependentNoiseDrawersShareFontFamily(t *testing.T) {
+	family := NewFontFamily()
+	if err := family.AddFont("fonts/actionj.ttf"); err != nil {
+		t.Fatal(err)
+	}
+	const workers = 8
+	var ready sync.WaitGroup
+	render := func(parallel bool) []byte {
+		drawer := textNoiseDrawer{fontFamily: family, dpi: 72, r: rand.New(rand.NewSource(42))}
+		dst := image.NewRGBA(image.Rect(0, 0, 220, 80))
+		calls := 0
+		cfg := NoiseConfig{
+			TextLength: 2, FontSizeJitter: 1, Density: NoiseDensityHigh,
+			TextColor: func(r *rand.Rand) color.Color {
+				calls++
+				// 各绘制器拿到相同字体和字号的 Face 后再继续，覆盖借用期重叠的情况。
+				if parallel && calls == 2 {
+					ready.Done()
+					ready.Wait()
+				}
+				return randLightColorFromRand(r)
+			},
+		}
+		err := drawer.DrawNoiseWithConfig(dst, cfg)
+		if parallel && calls < 2 {
+			ready.Done()
+			t.Error("did not reach second noise group")
+		}
+		if err != nil {
+			t.Error(err)
+		}
+		return dst.Pix
+	}
+	want := render(false)
+	ready.Add(workers)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			if !bytes.Equal(render(true), want) {
+				t.Error("concurrent rendering differs from serial rendering")
+			}
+		})
+	}
+	wg.Wait()
+}
 
 func Test_PointNoiseDrawer(t *testing.T) {
 	type args struct {

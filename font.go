@@ -9,8 +9,7 @@ import (
 	"path/filepath"
 	"sync"
 
-	"github.com/golang/freetype"
-	"github.com/golang/freetype/truetype"
+	"golang.org/x/image/font/opentype"
 )
 
 // DefaultFontFamily 默认字体家族
@@ -80,6 +79,7 @@ func SetFontPath(fontDirPath string) error {
 type FontFamily struct {
 	fonts         []string
 	fontCache     *sync.Map
+	faces         facePool
 	weights       map[string]int
 	fallbackFonts []string
 	r             *rand.Rand
@@ -94,19 +94,19 @@ const maxFontWeightMultiplier = 32
 
 // Random 从字体家族中随机选择一个字体
 // 返回值：
-// - *truetype.Font: 随机选择的字体
+// - *opentype.Font: 随机选择的字体
 // - error: 选择过程中的错误
 // 影响：从字体家族中随机选择一个字体，使用 fallback 机制
-func (f *FontFamily) Random() (*truetype.Font, error) {
+func (f *FontFamily) Random() (*opentype.Font, error) {
 	return f.RandomWithFallback()
 }
 
 // RandomWithFallback 从字体家族中加权随机选择一个字体，如果失败则使用 fallback
 // 返回值：
-// - *truetype.Font: 选择的字体
+// - *opentype.Font: 选择的字体
 // - error: 选择过程中的错误
 // 影响：根据字体权重随机选择字体，当首选字体加载失败时使用 fallback 字体
-func (f *FontFamily) RandomWithFallback() (*truetype.Font, error) {
+func (f *FontFamily) RandomWithFallback() (*opentype.Font, error) {
 	// 获取字体选择的快照
 	fontFiles, weights, fallbackFonts, err := f.snapshotSelection()
 	if err != nil {
@@ -147,104 +147,57 @@ func (f *FontFamily) RandomWithFallback() (*truetype.Font, error) {
 
 // WeightedCachedFonts 返回按权重扩展的字体，用于高效的加权随机选择
 // 返回值：
-// - []*truetype.Font: 按权重扩展的字体列表
+// - []*opentype.Font: 按权重扩展的字体列表
 // - error: 处理过程中的错误
 // 影响：返回一个字体列表，其中每个字体根据其权重出现多次，便于后续的随机选择
-func (f *FontFamily) WeightedCachedFonts() ([]*truetype.Font, error) {
-	// 获取字体选择的快照
-	fontFiles, weights, fallbackFonts, err := f.snapshotSelection()
-	if err != nil {
-		return nil, err
+func (f *FontFamily) WeightedCachedFonts() ([]*opentype.Font, error) {
+	// 保留注册顺序。只复制绘制需要的路径和权重，避免每次构造多个临时 map。
+	type entry struct {
+		path   string
+		weight int
 	}
+	f.mu.RLock()
+	files := make([]entry, len(f.fonts))
+	total := 0
+	for i, path := range f.fonts {
+		weight := min(max(1, f.weights[path]), maxFontWeightMultiplier)
+		files[i] = entry{path, weight}
+		total += weight
+	}
+	// SetFallbackFonts 只接受已注册的字体，并且每次替换整个切片。
+	fallback := f.fallbackFonts
+	f.mu.RUnlock()
 
-	// 构建 fallback 候选字体
-	candidates := buildFallbackCandidates("", fallbackFonts, fontFiles)
-	loaded := make(map[string]*truetype.Font, len(candidates))
+	if len(files) == 0 {
+		return nil, ErrNoFontsInFamily
+	}
+	out := make([]*opentype.Font, 0, total)
 	var firstErr error
-	// 加载候选字体
-	for _, fontFile := range candidates {
-		fontFace, loadErr := f.loadCachedFont(fontFile)
-		if loadErr != nil {
-			if firstErr == nil {
-				firstErr = loadErr
+	for _, file := range files {
+		face, err := f.loadCachedFont(file.path)
+		if err != nil {
+			// 全部加载失败时仍优先报告第一个 fallback 的错误。
+			if firstErr == nil || (len(fallback) > 0 && file.path == fallback[0]) {
+				firstErr = err
 			}
 			continue
 		}
-		loaded[fontFile] = fontFace
-	}
-
-	if len(loaded) == 0 {
-		if firstErr != nil {
-			return nil, firstErr
-		}
-		return nil, ErrNoFontsInFamily
-	}
-
-	// 计算总权重
-	totalWeight := 0
-	for _, fontFile := range fontFiles {
-		if _, ok := loaded[fontFile]; !ok {
-			continue
-		}
-		weight := weights[fontFile]
-		if weight <= 0 {
-			weight = 1
-		}
-		if weight > maxFontWeightMultiplier {
-			weight = maxFontWeightMultiplier
-		}
-		totalWeight += weight
-	}
-
-	// 按权重扩展字体列表
-	out := make([]*truetype.Font, 0, maxInt(1, totalWeight))
-	for _, fontFile := range fontFiles {
-		fontFace, ok := loaded[fontFile]
-		if !ok {
-			continue
-		}
-		weight := weights[fontFile]
-		if weight <= 0 {
-			weight = 1
-		}
-		if weight > maxFontWeightMultiplier {
-			weight = maxFontWeightMultiplier
-		}
-		for i := 0; i < weight; i++ {
-			out = append(out, fontFace)
+		for range file.weight {
+			out = append(out, face)
 		}
 	}
-
-	// 如果没有字体，使用 fallback 字体
 	if len(out) == 0 {
-		for _, fontFile := range fallbackFonts {
-			if fontFace, ok := loaded[fontFile]; ok {
-				out = append(out, fontFace)
-			}
-		}
-	}
-	// 如果仍然没有字体，使用所有加载的字体
-	if len(out) == 0 {
-		for _, fontFace := range loaded {
-			out = append(out, fontFace)
-		}
-	}
-	// 如果仍然没有字体，返回错误
-	if len(out) == 0 {
-		if firstErr != nil {
-			return nil, firstErr
-		}
-		return nil, ErrNoFontsInFamily
+		return nil, firstErr
 	}
 	return out, nil
 }
 
 // CachedFonts 返回字体家族中已解析字体的快照
 // 返回值：
-// - []*truetype.Font: 已解析的字体列表
+// - []*opentype.Font: 已解析的字体列表
 // - error: 处理过程中的错误
 // 影响：返回字体家族中所有字体的解析结果，未解析的字体将被解析并缓存
-func (f *FontFamily) CachedFonts() ([]*truetype.Font, error) {
+func (f *FontFamily) CachedFonts() ([]*opentype.Font, error) {
 	f.mu.RLock()
 	if len(f.fonts) == 0 {
 		f.mu.RUnlock()
@@ -253,20 +206,12 @@ func (f *FontFamily) CachedFonts() ([]*truetype.Font, error) {
 	fontFiles := append([]string(nil), f.fonts...)
 	f.mu.RUnlock()
 
-	fonts := make([]*truetype.Font, 0, len(fontFiles))
+	fonts := make([]*opentype.Font, 0, len(fontFiles))
 	for _, fontFile := range fontFiles {
-		// 尝试从缓存中加载
-		if v, ok := f.fontCache.Load(fontFile); ok {
-			fonts = append(fonts, v.(*truetype.Font))
-			continue
-		}
-		// 解析字体
-		font, err := f.parseFont(fontFile)
+		font, err := f.loadCachedFont(fontFile)
 		if err != nil {
 			return nil, err
 		}
-		// 缓存字体
-		f.fontCache.Store(fontFile, font)
 		fonts = append(fonts, font)
 	}
 	return fonts, nil
@@ -302,13 +247,13 @@ func (f *FontFamily) snapshotSelection() ([]string, map[string]int, []string, er
 // 参数：
 // - fontFile: 字体文件路径
 // 返回值：
-// - *truetype.Font: 解析后的字体
+// - *opentype.Font: 解析后的字体
 // - error: 加载过程中的错误
 // 影响：从缓存中加载字体，如果缓存中没有则解析并缓存
-func (f *FontFamily) loadCachedFont(fontFile string) (*truetype.Font, error) {
+func (f *FontFamily) loadCachedFont(fontFile string) (*opentype.Font, error) {
 	// 尝试从缓存中加载
 	if v, ok := f.fontCache.Load(fontFile); ok {
-		return v.(*truetype.Font), nil
+		return v.(*opentype.Font), nil
 	}
 	// 解析字体
 	fontFace, err := f.parseFont(fontFile)
@@ -397,21 +342,21 @@ func buildFallbackCandidates(primary string, fallbackFonts []string, allFonts []
 // 参数：
 // - fontFile: 字体文件路径
 // 返回值：
-// - *truetype.Font: 解析后的字体
+// - *opentype.Font: 解析后的字体
 // - error: 解析过程中的错误
 // 影响：读取并解析字体文件，返回解析后的字体对象
-func (f *FontFamily) parseFont(fontFile string) (*truetype.Font, error) {
+func (f *FontFamily) parseFont(fontFile string) (*opentype.Font, error) {
 	// 读取字体文件
 	fontBytes, err := os.ReadFile(fontFile)
 	if err != nil {
 		return nil, err
 	}
-	// 解析字体
-	font, err := freetype.ParseFont(fontBytes)
+	// 单字体文件也可按集合读取，TTC 文件沿用取第一款字体的行为。
+	collection, err := opentype.ParseCollection(fontBytes)
 	if err != nil {
 		return nil, err
 	}
-	return font, nil
+	return collection.Font(0)
 }
 
 // AddFont 向字体家族添加字体

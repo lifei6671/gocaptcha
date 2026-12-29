@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/draw"
@@ -14,8 +15,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang/freetype"
 	"golang.org/x/image/font"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/font/sfnt"
+	"golang.org/x/image/math/fixed"
 )
 
 var (
@@ -88,21 +91,11 @@ const (
 	WaveDistortionDual
 )
 
-// textDrawParams 文本绘制参数
-// 存储文本绘制的各种参数
-// 字段：
-// - fontSizes: 字体大小列表
-// - xPositions: X坐标位置列表
-// - yPositions: Y坐标位置列表
-// - fontIndexes: 字体索引列表
-// - colors: 颜色列表
-
-type textDrawParams struct {
-	fontSizes   []float64
-	xPositions  []int
-	yPositions  []int
-	fontIndexes []int
-	colors      []color.RGBA
+type glyphParams struct {
+	size  float64
+	pos   image.Point
+	index int
+	ink   color.RGBA
 }
 
 // textDrawer 文本绘制器
@@ -400,29 +393,156 @@ func drawRandomizedText(
 	withRand func(func(*rand.Rand)),
 ) error {
 	// 获取字体
-	fonts, err := DefaultFontFamily.WeightedCachedFonts()
+	family := DefaultFontFamily
+	fonts, err := family.WeightedCachedFonts()
 	if err != nil {
 		return err
 	}
 
-	// 创建freetype上下文
-	c := freetype.NewContext()
-	c.SetDPI(normalizeDPI(dpi))
-	c.SetClip(bounds)
-	c.SetDst(dst)
-	c.SetHinting(font.HintingFull)
-
 	// 预计算绘制参数
 	params := precomputeTextDrawParams(len(runes), bounds, len(fonts), withRand)
+	renderer := family.newTextRenderer(dst, dpi)
+	defer renderer.close()
 	// 绘制每个字符
-	for i, s := range runes {
-		c.SetSrc(image.NewUniform(params.colors[i]))
-		c.SetFontSize(params.fontSizes[i])
-		c.SetFont(fonts[params.fontIndexes[i]])
-
-		if _, err := c.DrawString(string(s), freetype.Pt(params.xPositions[i], params.yPositions[i])); err != nil {
+	for i := range runes {
+		p := &params[i]
+		if err := renderer.draw(fonts[p.index], p.size, p.pos, &p.ink, runes[i:i+1]); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+type faceKey struct {
+	font *opentype.Font
+	size float64
+	dpi  float64
+}
+
+// 每个字体家族只保留有限个空闲 Face。借出时移出池，保证字形缓冲区独占。
+type facePool struct {
+	mu   sync.Mutex
+	idle map[faceKey]font.Face
+}
+
+const (
+	// 高密度噪声预设使用 11 款字体、8 种字号。并发绘制结束后共用这一份上限。
+	maxCachedFaces = 128
+	// 超过此字号时，整张图只复用一套光栅化缓冲区。
+	maxCachedFacePixels = 96
+)
+
+func (p *facePool) acquire(key faceKey) (font.Face, error) {
+	p.mu.Lock()
+	face := p.idle[key]
+	delete(p.idle, key)
+	p.mu.Unlock()
+	if face != nil {
+		return face, nil
+	}
+	return opentype.NewFace(key.font, &opentype.FaceOptions{
+		Size: key.size, DPI: key.dpi, Hinting: font.HintingFull,
+	})
+}
+
+type textRenderer struct {
+	dst    draw.Image
+	dpi    float64
+	src    image.Uniform
+	pool   *facePool
+	faces  map[faceKey]font.Face
+	glyphs *glyphBuffer
+}
+
+func (f *FontFamily) newTextRenderer(dst draw.Image, dpi float64) textRenderer {
+	return textRenderer{dst: dst, dpi: normalizeDPI(dpi), pool: &f.faces, faces: make(map[faceKey]font.Face)}
+}
+
+func (t *textRenderer) close() {
+	if len(t.faces) == 0 {
+		return
+	}
+	p := t.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.idle == nil {
+		p.idle = make(map[faceKey]font.Face)
+	}
+	for key, face := range t.faces {
+		if p.idle[key] != nil {
+			face.Close()
+			continue
+		}
+		if len(p.idle) >= maxCachedFaces {
+			for oldKey, old := range p.idle {
+				delete(p.idle, oldKey)
+				old.Close()
+				break
+			}
+		}
+		p.idle[key] = face
+	}
+}
+
+func (t *textRenderer) draw(f *opentype.Font, size float64, pos image.Point, ink color.Color, text []rune) error {
+	// 与 opentype.NewFace 使用相同的 26.6 像素字号。
+	ppem := fixed.Int26_6(0.5 + size*t.dpi*64/72)
+	key := faceKey{f, size, t.dpi}
+	face := t.faces[key]
+	large := size*t.dpi/72 > maxCachedFacePixels
+	if !large && face == nil {
+		var err error
+		face, err = t.pool.acquire(key)
+		if err != nil {
+			return err
+		}
+		if len(t.faces) < maxCachedFaces {
+			t.faces[key] = face
+		} else {
+			defer face.Close()
+		}
+	}
+
+	t.src.C = ink
+	dot := fixed.P(pos.X, pos.Y)
+	needIndex := large || len(text) > 1
+	if needIndex && t.glyphs == nil {
+		t.glyphs = new(glyphBuffer)
+	}
+	var prev sfnt.GlyphIndex
+	for i, r := range text {
+		var id sfnt.GlyphIndex
+		if needIndex {
+			var err error
+			id, err = f.GlyphIndex(&t.glyphs.buf, r)
+			if err != nil {
+				return err
+			}
+		}
+		if i > 0 {
+			// opentype.Face.Kern 使用字体设计单位，直接传入当前字号计算像素字距。
+			kern, err := f.Kern(&t.glyphs.buf, prev, id, ppem, font.HintingFull)
+			if err != nil && err != sfnt.ErrNotFound {
+				return err
+			}
+			dot.X += kern
+		}
+		prev = id
+		if large {
+			advance, err := t.glyphs.drawLarge(t.dst, &t.src, f, id, ppem, dot)
+			if err != nil {
+				return fmt.Errorf("cannot rasterize glyph %U: %w", r, err)
+			}
+			dot.X += advance
+			continue
+		}
+		// 缺字时允许绘制字体的占位字形，光栅化失败时则没有掩码。
+		rect, mask, origin, advance, _ := face.Glyph(dot, r)
+		if mask == nil {
+			return fmt.Errorf("cannot rasterize glyph %U", r)
+		}
+		draw.DrawMask(t.dst, rect, &t.src, image.Point{}, mask, origin, draw.Over)
+		dot.X += advance
 	}
 	return nil
 }
@@ -434,21 +554,15 @@ func drawRandomizedText(
 // - fontCount: 字体数量
 // - withRand: 随机数生成器函数
 // 返回值：
-// - textDrawParams: 文本绘制参数
+// - []glyphParams: 每个字符的绘制参数
 // 影响：为每个字符生成随机的字体大小、位置、字体索引和颜色
 func precomputeTextDrawParams(
 	runeCount int,
 	bounds image.Rectangle,
 	fontCount int,
 	withRand func(func(*rand.Rand)),
-) textDrawParams {
-	params := textDrawParams{
-		fontSizes:   make([]float64, runeCount),
-		xPositions:  make([]int, runeCount),
-		yPositions:  make([]int, runeCount),
-		fontIndexes: make([]int, runeCount),
-		colors:      make([]color.RGBA, runeCount),
-	}
+) []glyphParams {
+	params := make([]glyphParams, runeCount)
 
 	width := bounds.Dx()
 	height := bounds.Dy()
@@ -465,11 +579,14 @@ func precomputeTextDrawParams(
 			}
 			fontSizeInt := maxInt(1, int(fontSize))
 
-			params.fontSizes[i] = fontSize
-			params.xPositions[i] = fontWidth*i + fontWidth/fontSizeInt
-			params.yPositions[i] = 5 + randIntn(r, yJitterRange) + int(fontSize/2)
-			params.fontIndexes[i] = randIntn(r, fontCount)
-			params.colors[i] = randDeepColorFrom(r)
+			x := fontWidth*i + fontWidth/fontSizeInt
+			y := 5 + randIntn(r, yJitterRange) + int(fontSize/2)
+			params[i] = glyphParams{
+				size:  fontSize,
+				pos:   bounds.Min.Add(image.Pt(x, y)),
+				index: randIntn(r, fontCount),
+				ink:   randDeepColorFrom(r),
+			}
 		}
 	})
 

@@ -1,8 +1,128 @@
 package gocaptcha
 
 import (
+	"bytes"
+	"errors"
+	"image"
+	"image/color"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"golang.org/x/image/font/opentype"
 )
+
+func TestBundledFontGlyphs(t *testing.T) {
+	paths, err := filepath.Glob("fonts/*.ttf")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no bundled fonts found: %v", err)
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			family := NewFontFamily()
+			if err := family.AddFont(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := family.SetFontWeight(path, 2); err != nil {
+				t.Fatal(err)
+			}
+			fonts, err := family.CachedFonts()
+			if err != nil || len(fonts) != 1 {
+				t.Fatalf("CachedFonts returned %d fonts, err %v", len(fonts), err)
+			}
+			f := fonts[0]
+			weighted, err := family.WeightedCachedFonts()
+			if err != nil || len(weighted) != 2 || weighted[0] != f || weighted[1] != f {
+				t.Fatalf("expected two references to the cached font, err %v", err)
+			}
+			checkGlyphs(t, family, f, TextCharacters)
+		})
+	}
+}
+
+func TestFontFamilyCollection(t *testing.T) {
+	family := NewFontFamily()
+	if err := family.AddFont("./testdata/Hiragino Sans GB.ttc"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := family.Random()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkGlyphs(t, family, f, []rune("验证码"))
+}
+
+func checkGlyphs(t *testing.T, family *FontFamily, f *opentype.Font, chars []rune) {
+	t.Helper()
+	dst := image.NewAlpha(image.Rect(0, 0, 144, 144))
+	empty := make([]byte, len(dst.Pix))
+	renderer := family.newTextRenderer(dst, DefaultDPI)
+	defer renderer.close()
+	for _, r := range chars {
+		if id, err := f.GlyphIndex(nil, r); err != nil || id == 0 {
+			t.Fatalf("missing glyph %q, err %v", r, err)
+		}
+		clear(dst.Pix)
+		if err := renderer.draw(f, 36, image.Pt(48, 80), color.Black, []rune{r}); err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(dst.Pix, empty) {
+			t.Fatalf("glyph %q rendered empty", r)
+		}
+	}
+}
+
+func TestWeightedFontsOrderAndFallback(t *testing.T) {
+	family := NewFontFamily()
+	const a, b = "fonts/3Dumb.ttf", "fonts/Comismsh.ttf"
+	for _, path := range []string{a, b} {
+		if err := family.AddFont(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := family.SetFallbackFonts(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := family.SetFontWeight(a, maxFontWeightMultiplier+1); err != nil {
+		t.Fatal(err)
+	}
+	registered, err := family.CachedFonts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	weighted, err := family.WeightedCachedFonts()
+	if err != nil || len(weighted) != maxFontWeightMultiplier+1 || weighted[0] != registered[0] || weighted[len(weighted)-1] != registered[1] {
+		t.Fatalf("unexpected font order or weight limit, err %v", err)
+	}
+	weighted[0] = nil
+	if err := family.SetFontWeight(a, 1); err != nil {
+		t.Fatal(err)
+	}
+	weighted, err = family.WeightedCachedFonts()
+	if err != nil || len(weighted) != 2 || weighted[0] != registered[0] || weighted[1] != registered[1] {
+		t.Fatalf("unexpected snapshot after weight change, err %v", err)
+	}
+
+	missing := NewFontFamily()
+	missing.fonts = []string{"absent.ttf", "absent-fallback.ttf"}
+	if err := missing.SetFallbackFonts(missing.fonts[1]); err != nil {
+		t.Fatal(err)
+	}
+	_, err = missing.WeightedCachedFonts()
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != missing.fonts[1] {
+		t.Fatalf("expected first fallback error, got %v", err)
+	}
+}
+
+func invalidFontCollection(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "truncated.ttc")
+	if err := os.WriteFile(path, []byte("ttcf"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 func TestFontFamily_Random(t *testing.T) {
 	type args struct {
@@ -31,7 +151,7 @@ func TestFontFamily_Random(t *testing.T) {
 			t:    fontFamily,
 			args: args{},
 			fn: func(family *FontFamily) error {
-				family.fonts = append(family.fonts, "./testdata/Hiragino Sans GB.ttc")
+				family.fonts = append(family.fonts, invalidFontCollection(t))
 				return nil
 			},
 			wantErr:  true,
@@ -109,7 +229,7 @@ func TestSetFonts(t *testing.T) {
 		{
 			name: "test2",
 			args: args{
-				fonts: []string{"./testdata/Hiragino Sans GB.ttc"},
+				fonts: []string{invalidFontCollection(t)},
 			},
 			wantErr: true,
 		},

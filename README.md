@@ -10,23 +10,25 @@
 
 ## 简介
 
-基于Golang实现的图片验证码生成库，可以实现随机字母个数，随机直线，随机噪点等。可以设置任意多字体，每个验证码随机选一种字体展示。
+基于 Go 实现的图片验证码生成库，支持随机字符、线条和噪点。可以设置多种字体并按权重为每个字符随机选择字体。
 
 ## 实例
 
-#### 使用：
+#### 安装
+
+需要 Go 1.26 或更高版本。字体解析和绘制使用 [golang.org/x/image/font/opentype](https://pkg.go.dev/golang.org/x/image/font/opentype)，安装时自动引入。
 
 ```
 	go get github.com/lifei6671/gocaptcha
 ```
 
-#### 使用的类库
+#### 字体 API 升级说明
 
-```
-	go get github.com/golang/freetype
-	go get github.com/golang/freetype/truetype
-	go get golang.org/x/image
-```
+`SetFonts`、`SetFontPath` 和绘制接口的用法保持不变。相同的字体、字号和坐标可能产生略有差异的像素。
+
+`SetFontPath` 仍只扫描 `.ttf` 文件。可用 `SetFonts` 显式加载单个 TTF、OTF 文件或 TTC 集合，集合取第一款字体。
+
+`FontFamily.Random` 和 `RandomWithFallback` 现在返回 `*opentype.Font`，`CachedFonts` 和 `WeightedCachedFonts` 返回 `[]*opentype.Font`，第二个返回值仍为 `error`。显式声明旧字体类型或调用旧字体方法的代码需要适配。
 
 #### 代码
 具体实例可以查看example目录，有生成的验证码图片。

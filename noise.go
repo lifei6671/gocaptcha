@@ -9,9 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"sync"
-
-	"github.com/golang/freetype"
-	"golang.org/x/image/font"
+	"unicode/utf8"
 )
 
 // NoiseDensity 噪声密度类型
@@ -271,13 +269,6 @@ func (n *textNoiseDrawer) DrawNoiseWithConfig(img draw.Image, config NoiseConfig
 		return nil
 	}
 
-	// 创建freetype上下文
-	c := freetype.NewContext()
-	c.SetDPI(normalizeDPI(n.dpi))
-	c.SetClip(bounds)
-	c.SetDst(img)
-	c.SetHinting(font.HintingFull)
-
 	textColor := config.TextColor
 	textLength := config.TextLength
 	fontJitter := config.FontSizeJitter
@@ -291,6 +282,8 @@ func (n *textNoiseDrawer) DrawNoiseWithConfig(img draw.Image, config NoiseConfig
 		return err
 	}
 
+	renderer := fontFamily.newTextRenderer(img, n.dpi)
+	defer renderer.close()
 	var drawErr error
 	// 使用随机数生成器绘制噪声
 	n.withRand(func(r *rand.Rand) {
@@ -300,13 +293,11 @@ func (n *textNoiseDrawer) DrawNoiseWithConfig(img draw.Image, config NoiseConfig
 			rawFontSize = 1
 		}
 
+		var light color.RGBA
+		var text []rune
 		for i := 0; i < total; i++ {
-			if drawErr != nil {
-				return
-			}
-
 			// 随机选择字体
-			c.SetFont(fonts[randIntn(r, len(fonts))])
+			f := fonts[randIntn(r, len(fonts))]
 
 			// 随机位置
 			x := bounds.Min.X + randIntn(r, width)
@@ -317,12 +308,29 @@ func (n *textNoiseDrawer) DrawNoiseWithConfig(img draw.Image, config NoiseConfig
 				fontSize = 1
 			}
 
-			// 设置文本颜色和大小
-			c.SetSrc(image.NewUniform(noiseColorFrom(r, textColor, randLightColorFromRand)))
-			c.SetFontSize(fontSize)
-			// 绘制随机文本
-			if _, err := c.DrawString(randTextFromRand(r, textLength), freetype.Pt(x, y)); err != nil {
-				drawErr = err
+			var ink color.Color
+			if textColor != nil {
+				ink = textColor(r)
+			} else {
+				light = randLightColorFromRand(r)
+				ink = &light
+			}
+			if len(TextCharacters) == 0 {
+				continue
+			}
+			if text == nil {
+				text = make([]rune, textLength)
+			}
+			for j := range text {
+				ch := TextCharacters[randIntn(r, len(TextCharacters))]
+				// 保持原先转换为 string 时对非法码点的替换行为。
+				if !utf8.ValidRune(ch) {
+					ch = utf8.RuneError
+				}
+				text[j] = ch
+			}
+			drawErr = renderer.draw(f, fontSize, image.Pt(x, y), ink, text)
+			if drawErr != nil {
 				return
 			}
 		}
@@ -337,27 +345,6 @@ func (n *textNoiseDrawer) DrawNoiseWithConfig(img draw.Image, config NoiseConfig
 // 影响：确保在安全的情况下使用随机数生成器
 func (n *textNoiseDrawer) withRand(fn func(r *rand.Rand)) {
 	withDrawerRand(&n.r, &n.randOnce, &n.randMu, fn)
-}
-
-// randTextFromRand 从随机数生成器生成随机文本
-// 参数：
-// - r: 随机数生成器
-// - num: 文本长度
-// 返回值：
-// - string: 生成的随机文本
-// 影响：生成指定长度的随机文本，用于文本噪声
-func randTextFromRand(r *rand.Rand, num int) string {
-	if num <= 0 {
-		num = defaultNoiseTextLength
-	}
-	if len(TextCharacters) == 0 {
-		return ""
-	}
-	text := make([]rune, num)
-	for i := 0; i < num; i++ {
-		text[i] = TextCharacters[randIntn(r, len(TextCharacters))]
-	}
-	return string(text)
 }
 
 // normalizeNoiseConfig 标准化噪声配置
@@ -448,7 +435,7 @@ func noiseColorFrom(r *rand.Rand, fn NoiseColorFunc, fallback func(*rand.Rand) c
 // 返回值：
 // - color.Color: 生成的亮色
 // 影响：生成较亮的随机颜色，用于文本噪声
-func randLightColorFromRand(r *rand.Rand) color.Color {
+func randLightColorFromRand(r *rand.Rand) color.RGBA {
 	return color.RGBA{
 		R: uint8(randIntn(r, 128) + 128),
 		G: uint8(randIntn(r, 128) + 128),
