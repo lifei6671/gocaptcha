@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/lifei6671/gocaptcha"
+	"github.com/lifei6671/gocaptcha/v2"
 )
 
 const (

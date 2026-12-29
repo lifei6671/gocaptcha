@@ -18,11 +18,17 @@
 
 需要 Go 1.26 或更高版本。字体解析和绘制使用 [golang.org/x/image/font/opentype](https://pkg.go.dev/golang.org/x/image/font/opentype)，安装时自动引入。
 
+```sh
+go get github.com/lifei6671/gocaptcha/v2@v2.0.0
 ```
-	go get github.com/lifei6671/gocaptcha
+
+```go
+import "github.com/lifei6671/gocaptcha/v2"
 ```
 
 #### 字体 API 升级说明
+
+从 v1 升级时，请将所有引用本库的导入路径改为 `github.com/lifei6671/gocaptcha/v2`，再执行 `go mod tidy` 和 `go test ./...`。详见 [v2.0.0 升级指南和性能对比](CHANGELOG.zh-CN.md#200---2026-12-29)。
 
 `SetFonts`、`SetFontPath` 和绘制接口的用法保持不变。相同的字体、字号和坐标可能产生略有差异的像素。
 

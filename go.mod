@@ -1,4 +1,4 @@
-module github.com/lifei6671/gocaptcha
+module github.com/lifei6671/gocaptcha/v2
 
 go 1.26.0
 
